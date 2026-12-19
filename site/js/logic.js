@@ -81,10 +81,34 @@ export function periodBounds(key, payday, rec) {
 export const sum = (arr) => arr.reduce((s, v) => s + (Number(v) || 0), 0);
 export function itemsOf(rec, config) {
   // 월급 입력 시점의 항목 스냅샷이 있으면 그걸 씀 (나중에 설정을 바꿔도 과거 기록은 그대로)
-  return (rec && Array.isArray(rec.items)) ? rec.items : (config.items || []);
+  const cfgItems = (config && config.items) || [];
+  if (!(rec && Array.isArray(rec.items))) return cfgItems;
+  // 단, '매달 금액이 다름' 표시는 나중에 켜도 그 달에 바로 적용
+  const varIds = new Set(cfgItems.filter((i) => i.variable).map((i) => i.id));
+  return rec.items.map((i) => (varIds.has(i.id) && !i.variable ? { ...i, variable: true } : i));
 }
 export function activeItems(items, kind) {
   return items.filter((it) => it.kind === kind && it.on !== false);
+}
+
+// 매달 금액이 다른 항목: 직전 기간들 중 가장 최근 실제 기록값
+export function lastActual(itemId, months, beforeKey) {
+  const keys = Object.keys(months || {}).filter((k) => k < beforeKey).sort().reverse();
+  for (const k of keys) {
+    const p = months[k] && months[k].paid;
+    if (p && p[itemId] != null) return Number(p[itemId]) || 0;
+  }
+  return null;
+}
+// 항목의 이번 기간 금액: 실제 기록 > (변동 항목) 지난 실제값 > 설정한 예상 금액
+export function itemAmount(it, rec, key, months) {
+  const p = rec && rec.paid && rec.paid[it.id];
+  if (p != null) return { amount: Number(p) || 0, state: 'paid' };
+  if (it.variable) {
+    const la = months ? lastActual(it.id, months, key) : null;
+    return { amount: la != null ? la : Number(it.amount) || 0, state: 'estimate' };
+  }
+  return { amount: Number(it.amount) || 0, state: 'fixed' };
 }
 export function spendTotal(spend) {
   if (!spend) return 0;
@@ -92,14 +116,26 @@ export function spendTotal(spend) {
 }
 
 // 한 기간의 현금 수지. ΔB = Q_in − (Q_save + Q_fixed + Q_var)
-export function periodSummary(key, rec, config, today) {
+// 항목이 나가는 곳: account = 통장에서 나감(기본), payroll = 월급에서 미리 빠짐(급여공제), company = 회사가 냄
+export const sourceOf = (it) => (it && (it.source === 'payroll' || it.source === 'company') ? it.source : 'account');
+
+export function periodSummary(key, rec, config, today, months = null) {
   const items = itemsOf(rec, config);
-  const net = rec && rec.salary ? Number(rec.salary.net) || 0 : 0;
-  const save = sum(activeItems(items, 'save').map((i) => i.amount));
-  const fixed = sum(activeItems(items, 'fixed').map((i) => i.amount));
-  const budget = net - save - fixed;               // 생활비 예산
+  const net = rec && rec.salary ? Number(rec.salary.net) || 0 : 0;   // 통장에 실제 들어온 금액
+  const amt = (it) => itemAmount(it, rec, key, months).amount;
+  const saves = activeItems(items, 'save'), fixeds = activeItems(items, 'fixed');
+  const fromAcc = (it) => sourceOf(it) === 'account';
+  const save = sum(saves.map(amt));                                 // 저축 전체 (급여공제·회사지원 포함)
+  const fixed = sum(fixeds.map(amt));
+  const saveAcc = sum(saves.filter(fromAcc).map(amt));              // 통장에서 나가는 저축
+  const fixedAcc = sum(fixeds.filter(fromAcc).map(amt));
+  const pre = (save - saveAcc) + (fixed - fixedAcc);                // 통장에 들어오기 전에 이미 빠진 금액
+  const inTotal = net + pre;                                        // Q_in = 실수령 + 미리 빠진 금액
+  // 매달 금액이 다른 항목의 기록 상태
+  const variable = items.filter((it) => it.on !== false && it.variable).map((it) => ({ ...it, ...itemAmount(it, rec, key, months) }));
+  const budget = net - saveAcc - fixedAcc;         // 생활비 예산 (통장 기준)
   const spent = spendTotal(rec && rec.spend);      // 변동지출
-  const remain = budget - spent;                   // 남은 돈 (= ΔB)
+  const remain = budget - spent;                   // 남은 돈 ΔB = Q_in − (저축 + 고정 + 변동)
   const b = periodBounds(key, config.payday, rec);
   const t = dayNum(today);
   const s = dayNum(b.start), e = dayNum(b.end);
@@ -110,12 +146,14 @@ export function periodSummary(key, rec, config, today) {
   const daily = daysLeft > 0 ? Math.floor(Math.max(remain, 0) / daysLeft) : 0;
   const burn = budget > 0 ? spent / budget : (spent > 0 ? Infinity : 0);
   return {
-    key, net, save, fixed, budget, spent, remain, daily, daysLeft, elapsed, burn,
-    pace: burn - elapsed,                                    // +면 시간보다 돈이 빨리 줄어드는 중
-    saveRatePlan: net > 0 ? save / net : 0,                  // 계획 저축률
-    saveRateActual: net > 0 ? (save + remain) / net : 0,     // 실제 저축률 (남은 돈 포함)
-    fixedRatio: net > 0 ? fixed / net : 0,
+    key, net, pre, inTotal, save, fixed, saveAcc, fixedAcc, budget, spent, remain, daily, daysLeft, elapsed, burn,
+    pace: burn - elapsed,                                              // +면 시간보다 돈이 빨리 줄어드는 중
+    saveRatePlan: inTotal > 0 ? save / inTotal : 0,                    // 계획 저축률
+    saveRateActual: inTotal > 0 ? (save + remain) / inTotal : 0,       // 실제 저축률 (남은 돈 포함)
+    fixedRatio: inTotal > 0 ? fixed / inTotal : 0,
     hasSalary: !!(rec && rec.salary),
+    variable,
+    pending: variable.filter((v) => v.state !== 'paid'),
     ...b,
   };
 }
@@ -139,7 +177,7 @@ export function yearToDate(year, months, config) {
     // 저축·급여는 입금일 기준 연도로 귀속
     if (paidYear === year) {
       for (const it of activeItems(itemsOf(rec, config), 'save').concat(activeItems(itemsOf(rec, config), 'fixed'))) {
-        if (it.tag) tags[it.tag] = (tags[it.tag] || 0) + (Number(it.amount) || 0);
+        if (it.tag) tags[it.tag] = (tags[it.tag] || 0) + itemAmount(it, rec, key, months).amount;
       }
       if (rec.salary.gross) { gross += Number(rec.salary.gross) || 0; grossMonths++; }
       net += Number(rec.salary.net) || 0;

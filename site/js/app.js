@@ -11,6 +11,8 @@ const TAGS = {
 };
 const LOCKED = new Set(['pension', 'irp', 'youth', 'isa']);   // 중도 인출이 어려운 계좌
 const METHOD = { credit: '신용', debit: '체크', cash: '현금' };
+const SOURCE = { account: '통장에서', payroll: '월급에서 공제', company: '회사가 냄' };
+const SOURCE_TAG = { account: '', payroll: '<span class="tag">급여공제</span>', company: '<span class="tag">회사 부담</span>' };
 
 const ICON = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 16a8 8 0 1 1 16 0"/><path d="M12 16l4-5"/><path d="M3 19.5h18"/></svg>',
@@ -115,22 +117,23 @@ function homeView() {
   const cfg = store.config, months = store.months;
   const key = L.currentKey(today, cfg.payday, months);
   const rec = months[key];
-  const s = L.periodSummary(key, rec, cfg, today);
+  const s = L.periodSummary(key, rec, cfg, today, months);
 
   if (!s.hasSalary) {
     const last = latestSalaryRec(months);
     const expNet = last ? last.rec.salary.net : 0;
-    const items = cfg.items || [];
+    const items = (cfg.items || []).filter((i) => L.sourceOf(i) === 'account');
     const save = L.sum(L.activeItems(items, 'save').map((i) => i.amount));
     const fixed = L.sum(L.activeItems(items, 'fixed').map((i) => i.amount));
     return `
     <section class="blk grid-bg">
       <h2>이번 기간 월급 <span>${L.paydayOfKey(key, cfg.payday)} 예정</span></h2>
       <p style="margin:0 0 12px">아직 입력되지 않았습니다. 월급이 들어오면 아래 버튼을 눌러 주세요.</p>
-      ${expNet ? `<div class="eq">지난달 기준 예상: <b>${L.won(expNet)}</b> − 저축 <b>${L.won(save)}</b> − 고정 <b>${L.won(fixed)}</b></div>
+      ${expNet ? `<div class="eq">지난달 기준 예상: 실수령 <b>${L.won(expNet)}</b> − 통장 저축 <b>${L.won(save)}</b> − 통장 고정 <b>${L.won(fixed)}</b></div>
       <div class="big"><span class="v num">${L.won(expNet - save - fixed)}</span><span class="u">원 생활비 예상</span></div>` : ''}
     </section>
     <section class="blk"><div class="row"><button class="btn pri" data-act="sheet-salary">월급 들어옴</button><button class="btn" data-act="sheet-spend">지출 기록</button></div></section>
+    ${variableBlock(s)}
     ${recentEntries(rec)}`;
   }
 
@@ -144,7 +147,7 @@ function homeView() {
   else if (s.elapsed > 0.05) note = `<div class="note">예산 소진이 시간 경과 이내입니다. 지금 속도면 기간 말 <b class="num">${L.won(Math.max(projRemain, 0))}</b>원 남음.</div>`;
   else note = '';
 
-  const total = Math.max(s.net, s.save + s.fixed + s.spent, 1);
+  const total = Math.max(s.inTotal, s.save + s.fixed + s.spent, 1);
   const w = (v) => `${Math.max(v, 0) / total * 100}%`;
   const segs = [
     ['s1', s.save, '저축'], ['s2', s.fixed, '고정'], ['s3', Math.min(s.spent, Math.max(s.budget, 0)), '변동'],
@@ -153,7 +156,8 @@ function homeView() {
   return `
   <section class="blk grid-bg">
     <div class="eq">현금 수지 &nbsp;ΔB = Q<sub>in</sub> − (Q<sub>저축</sub> + Q<sub>고정</sub> + Q<sub>변동</sub>)</div>
-    <div class="eq" style="margin-top:2px"><b>${L.won(s.net)}</b> − (<b>${L.won(s.save)}</b> + <b>${L.won(s.fixed)}</b> + <b>${L.won(s.spent)}</b>)</div>
+    ${s.pre > 0 ? `<div class="eq" style="margin-top:2px">Q<sub>in</sub> = 실수령 <b>${L.won(s.net)}</b> + 미리 빠진 <b>${L.won(s.pre)}</b></div>` : ''}
+    <div class="eq" style="margin-top:2px"><b>${L.won(s.inTotal)}</b> − (<b>${L.won(s.save)}</b> + <b>${L.won(s.fixed)}</b> + <b>${L.won(s.spent)}</b>)</div>
     <div class="big"><span class="v num ${over ? 'neg' : ''}">${over ? '−' : ''}${L.won(Math.abs(s.remain))}</span><span class="u">원 ${over ? '초과' : '남음'}</span></div>
     <div class="sub">${s.daysLeft > 0 ? `하루 가용 ${L.won(s.daily)}원 × ${s.daysLeft}일` : '기간 종료'}</div>
   </section>
@@ -166,25 +170,36 @@ function homeView() {
     ${note}
   </section>
   <section class="blk">
-    <h2>월급 분배 <span class="num">${L.won(s.net)}원</span></h2>
+    <h2>월급 분배 <span class="num">${L.won(s.inTotal)}원</span></h2>
     <div class="stack" role="img" aria-label="저축 ${L.pct(s.save / total)}, 고정 ${L.pct(s.fixed / total)}, 변동 ${L.pct(s.spent / total)}">
       ${segs.map(([c, v, lb]) => v > 0 ? `<span class="${c}" style="width:${w(v)}">${v / total > 0.12 ? lb : ''}</span>` : '').join('')}
     </div>
     <div class="legend">
-      ${segs.filter(([, v]) => v > 0).map(([c, v, lb]) => `<span><i class="sw ${c}"></i>${lb}</span><span class="num">${L.won(v)}</span><span class="num muted">${L.pct(v / s.net)}</span>`).join('')}
+      ${segs.filter(([, v]) => v > 0).map(([c, v, lb]) => `<span><i class="sw ${c}"></i>${lb}</span><span class="num">${L.won(v)}</span><span class="num muted">${L.pct(v / total)}</span>`).join('')}
     </div>
   </section>
   <section class="blk">
     <h2>지표</h2>
     <div class="kv">
-      <span>계획 저축률 <span class="sym">s_p = Q저축/Q_in</span></span><span class="num">${s.saveRatePlan.toFixed(2)}</span>
+      <span>계획 저축률 <span class="sym">Q저축/Q_in</span></span><span class="num">${s.saveRatePlan.toFixed(2)}</span>
       <span>실제 저축률 <span class="sym">(Q저축+ΔB)/Q_in</span></span><span class="num">${s.saveRateActual.toFixed(2)}</span>
       <span>고정비율 <span class="sym">f = Q고정/Q_in</span></span><span class="num">${s.fixedRatio.toFixed(2)}</span>
-      <span>생활비 예산</span><span class="num">${L.won(s.budget)}</span>
+      <span>생활비 예산 <span class="sym">실수령 − 통장 저축·고정</span></span><span class="num">${L.won(s.budget)}</span>
     </div>
   </section>
   <section class="blk"><div class="row"><button class="btn pri" data-act="sheet-spend">지출 기록</button><button class="btn" data-act="sheet-salary">월급 수정</button></div></section>
+  ${variableBlock(s)}
   ${recentEntries(rec)}`;
+}
+
+// 매달 금액이 다른 항목 (관리비 등): 예상 금액으로 계산하다가 나가면 실제 금액 기록
+function variableBlock(s) {
+  if (!s.variable.length) return '';
+  return `<section class="blk"><h2>매달 금액이 다른 항목 <span>${s.pending.length ? `${s.pending.length}개 기록 전` : '모두 기록됨'}</span></h2>
+    ${s.variable.map((v) => `<button class="item ${v.state === 'paid' ? '' : 'pend'}" data-act="sheet-paid" data-id="${esc(v.id)}">
+      <span class="nm">${esc(v.name)}</span><span class="am">${v.state === 'paid' ? '' : '예상 '}${L.won(v.amount)}</span>
+      <span class="meta">${v.state === 'paid' ? '실제 금액 기록됨 · 누르면 수정' : '나가면 눌러서 실제 금액 기록'}</span></button>`).join('')}
+  </section>`;
 }
 
 function recentEntries(rec) {
@@ -204,16 +219,19 @@ function itemsView() {
   const net = last ? last.rec.salary.net : 0;
   const sSum = L.sum(L.activeItems(items, 'save').map((i) => i.amount));
   const fSum = L.sum(L.activeItems(items, 'fixed').map((i) => i.amount));
+  const accSum = L.sum(items.filter((i) => i.on !== false && L.sourceOf(i) === 'account').map((i) => i.amount));
+  const preSum = sSum + fSum - accSum;
   const row = (it) => `<button class="item ${it.on === false ? 'off' : ''}" data-act="sheet-item" data-id="${esc(it.id)}">
-    <span class="nm">${esc(it.name)}${it.tag && !String(it.name).startsWith(TAGS[it.tag] || '\u0000') ? `<span class="tag">${esc(TAGS[it.tag] || it.tag)}</span>` : ''}</span>
-    <span class="am">${L.won(it.amount)}</span>
-    ${it.day ? `<span class="meta">매월 ${Number(it.day)}일</span>` : ''}</button>`;
+    <span class="nm">${esc(it.name)}${it.tag && !String(it.name).startsWith(TAGS[it.tag] || '\u0000') ? `<span class="tag">${esc(TAGS[it.tag] || it.tag)}</span>` : ''}${it.variable ? '<span class="tag">변동</span>' : ''}${SOURCE_TAG[L.sourceOf(it)]}</span>
+    <span class="am">${it.variable ? '예상 ' : ''}${L.won(it.amount)}</span>
+    ${it.day || it.variable ? `<span class="meta">${[it.day ? `매월 ${Number(it.day)}일` : '', it.variable ? '매달 실제 금액은 현황 탭에서 기록' : ''].filter(Boolean).join(' · ')}</span>` : ''}</button>`;
   return `
   <section class="blk grid-bg">
     <div class="kv">
       <span>저축·투자 합계</span><span class="num">${L.won(sSum)}</span>
       <span>고정지출 합계</span><span class="num">${L.won(fSum)}</span>
-      ${net ? `<span>예상 생활비 <span class="sym">최근 실수령 ${L.man(net)} 기준</span></span><span class="num" style="color:var(--cobalt)">${L.won(net - sSum - fSum)}</span>` : ''}
+      ${preSum ? `<span>그중 월급에서 미리 빠짐·회사 부담</span><span class="num">${L.won(preSum)}</span>` : ''}
+      ${net ? `<span>예상 생활비 <span class="sym">최근 실수령 ${L.man(net)} − 통장에서 나가는 ${L.man(accSum)}</span></span><span class="num" style="color:var(--cobalt)">${L.won(net - accSum)}</span>` : ''}
     </div>
   </section>
   <section class="blk"><h2>저축·투자 <span class="num">${L.won(sSum)}</span></h2>${save.map(row).join('') || '<p class="muted" style="margin:0">항목 없음</p>'}
@@ -230,13 +248,13 @@ function analysisView() {
   if (!keys.length) return '<p class="empty muted">월급을 한 번 이상 입력하면 분석이 표시됩니다.</p>' + taxBlock(cfg, months) + reportsBlock();
   const cur = L.currentKey(today, cfg.payday, months);
   if (!anKey || !keys.includes(anKey)) {
-    const done = keys.filter((k) => k < cur || L.periodSummary(k, months[k], cfg, today).daysLeft === 0);
+    const done = keys.filter((k) => k < cur || L.periodSummary(k, months[k], cfg, today, months).daysLeft === 0);
     anKey = done.length ? done[done.length - 1] : keys[keys.length - 1];
   }
   const i = keys.indexOf(anKey);
-  const s = L.periodSummary(anKey, months[anKey], cfg, today);
+  const s = L.periodSummary(anKey, months[anKey], cfg, today, months);
   const prevKey = keys[i - 1];
-  const p = prevKey ? L.periodSummary(prevKey, months[prevKey], cfg, today) : null;
+  const p = prevKey ? L.periodSummary(prevKey, months[prevKey], cfg, today, months) : null;
   const d = (a, b, inv = false) => {
     if (!p) return '';
     const x = a - b; if (Math.abs(x) < 0.005) return '<span class="delta muted">±0</span>';
@@ -255,7 +273,8 @@ function analysisView() {
   <section class="blk grid-bg">
     <h2>현금 수지 결과</h2>
     <div class="kv">
-      <span>실수령 Q_in</span><span class="num">${L.won(s.net)}</span>
+      <span>실수령 (통장 입금)</span><span class="num">${L.won(s.net)}</span>
+      ${s.pre > 0 ? `<span>월급에서 미리 빠짐·회사 부담</span><span class="num">${L.won(s.pre)}</span><span>Q_in 합계</span><span class="num">${L.won(s.inTotal)}</span>` : ''}
       <span>저축·투자</span><span class="num">${L.won(s.save)}</span>
       <span>고정지출</span><span class="num">${L.won(s.fixed)}</span>
       <span>변동지출 <span class="sym">신용 ${L.man(sp.credit || 0)} · 체크 ${L.man(sp.debit || 0)} · 현금 ${L.man(sp.cash || 0)}</span></span><span class="num">${L.won(s.spent)}</span>
@@ -477,13 +496,24 @@ function settingsView() {
 }
 
 // ---------- 초기 연결 화면 ----------
+function storageWorks() {
+  try { localStorage.setItem('sal.probe', '1'); const ok = localStorage.getItem('sal.probe') === '1'; localStorage.removeItem('sal.probe'); return ok; } catch { return false; }
+}
 function renderSetup(err = '') {
   const host = location.hostname;
   const owner = host.endsWith('.github.io') ? host.split('.')[0] : '';
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  const warn = !storageWorks()
+    ? '<div class="note warn" style="margin-top:0">이 브라우저가 저장을 막고 있어서 열 때마다 토큰을 묻게 됩니다. 사파리의 개인정보 보호 브라우징이 켜져 있으면 끄고 다시 열어 주세요.</div>'
+    : ios && !standalone
+      ? '<div class="note warn" style="margin-top:0">지금 <b>사파리 탭</b>에서 열려 있습니다. 사파리 탭과 홈 화면 아이콘은 저장 공간이 따로라서, 여기서 연결해도 아이콘으로 열면 또 묻습니다. <b>공유 → 홈 화면에 추가</b> 후 그 아이콘으로 열어서 한 번만 연결하세요.</div>'
+      : '';
   app.innerHTML = `
   <div class="strip"><h1>월급 관리 · 연결</h1></div>
   <div class="setup">
-    <p style="margin-top:0">지출 기록을 <b>비공개 저장소</b>(salary-data)에 저장합니다. 그 저장소 하나에만 쓸 수 있는 토큰을 한 번 넣어 주세요. 토큰은 이 기기에만 저장되고 다른 곳으로 보내지지 않습니다.</p>
+    ${warn}
+    <p style="margin-top:${warn ? '14px' : '0'}">지출 기록을 <b>비공개 저장소</b>(salary-data)에 저장합니다. 그 저장소 하나에만 쓸 수 있는 토큰을 한 번 넣어 주세요. 토큰은 이 기기에만 저장되고 다른 곳으로 보내지지 않습니다.</p>
     <ol>
       <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">토큰 만들기 페이지</a> 열기</li>
       <li>Repository access → <b>Only select repositories</b> → <code>salary-data</code></li>
@@ -509,6 +539,9 @@ function renderSetup(err = '') {
       if (!r.private) { renderSetup('이 저장소는 공개 상태입니다. 돈 기록이 누구에게나 보이게 되므로 비공개 저장소를 지정하세요.'); return; }
       settings = { mode: 'github', owner, repo, token };
       saveSettings(settings);
+      const back = loadSettings();
+      if (!back || back.token !== token) { renderSetup('연결은 됐지만 이 브라우저가 저장을 막아 다음에 또 물어보게 됩니다. 개인정보 보호 브라우징을 끄고 다시 시도하세요.'); return; }
+      try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
       start();
     } catch { renderSetup('GitHub에 연결하지 못했습니다. 네트워크를 확인하세요.'); }
   });
@@ -520,7 +553,7 @@ function closeSheet() { sheet = null; $('#sheetRoot').innerHTML = ''; }
 function renderSheet() {
   const root = $('#sheetRoot'); if (!root) return;
   if (!sheet) { root.innerHTML = ''; return; }
-  const body = { salary: salarySheet, spend: spendSheet, item: itemSheet }[sheet.type]();
+  const body = { salary: salarySheet, spend: spendSheet, item: itemSheet, paid: paidSheet }[sheet.type]();
   root.innerHTML = `<div class="scrim" data-act="scrim"><div class="sheet" role="dialog" aria-modal="true">${body}</div></div>`;
   const first = root.querySelector('input:not([type=hidden]):not([type=checkbox])');
   if (first && !sheet.noFocus) setTimeout(() => first.focus(), 50);
@@ -541,12 +574,12 @@ function salarySheet() {
     <p class="hint" id="salKey">→ <b>${key.replace('-', '년 ')}월</b> 월급으로 기록 · 지난달 금액이 채워져 있습니다</p>
     <form id="salForm" novalidate>
       <label class="field"><span>입금일</span><input type="date" id="paidOn" value="${paidOn}" max="${L.addDays(today, 40)}"></label>
-      <label class="field"><span>실수령액 (통장에 들어온 금액)</span><input id="net" class="money" inputmode="numeric" value="${fmtInput(base.net)}" data-money><span class="err" id="netErr" hidden>실수령액을 입력하세요.</span></label>
+      <label class="field"><span>실수령액 (통장에 들어온 금액 그대로)</span><input id="net" class="money" inputmode="numeric" value="${fmtInput(base.net)}" data-money><span class="err" id="netErr" hidden>실수령액을 입력하세요.</span></label>
       <label class="field"><span>세전 지급액 (선택 · 연말정산 계산용)</span><input id="gross" class="money" inputmode="numeric" value="${fmtInput(base.gross)}" data-money></label>
       <details><summary>공제 내역 (선택 · 급여명세서)</summary>
         <div class="two">${D.map(([k, lb]) => `<label class="field"><span>${lb}</span><input id="d_${k}" class="money" inputmode="numeric" value="${fmtInput(dd[k])}" data-money></label>`).join('')}</div>
       </details>
-      <p class="muted" style="font-size:13px;margin:0 0 12px">저장하면 현재 고정비 탭의 저축·고정지출 목록이 이 달 기록에 함께 저장됩니다.</p>
+      <p class="muted" style="font-size:13px;margin:0 0 12px">연금저축처럼 월급에서 미리 빠지는 항목은 고정비 탭에서 '월급에서 미리 빠짐'으로 지정해 두면 앱이 알아서 더해 계산합니다. 저장하면 현재 고정비 목록이 이 달 기록에 함께 저장됩니다.</p>
       <div class="row"><button type="button" class="btn ghost" data-act="close">취소</button><button class="btn pri" type="submit">저장</button></div>
       ${ex && ex.salary ? '<button type="button" class="link" data-act="salary-delete" style="color:var(--warn)">이 달 월급 기록 삭제</button>' : ''}
     </form>`;
@@ -589,17 +622,39 @@ function itemSheet() {
   const it = sheet.id ? (cfg.items || []).find((x) => x.id === sheet.id) : null;
   const kind = sheet.kind || (it && it.kind) || 'fixed';
   const v = it || { name: '', amount: 0, tag: '', day: '', on: true };
+  const src = sheet.source || L.sourceOf(v);
   return `
     <h3>${it ? '항목 수정' : '항목 추가'}</h3>
     <form id="itemForm" novalidate>
       <div class="seg two-way" role="group" aria-label="종류"><button type="button" data-act="item-kind" data-k="save" aria-pressed="${kind === 'save'}">저축·투자</button><button type="button" data-act="item-kind" data-k="fixed" aria-pressed="${kind === 'fixed'}">고정지출</button></div>
       <label class="field"><span>이름</span><input id="iName" maxlength="30" value="${esc(v.name)}"><span class="err" id="iErr" hidden>이름과 금액을 입력하세요.</span></label>
-      <div class="two"><label class="field"><span>월 금액</span><input id="iAmt" class="money" inputmode="numeric" value="${fmtInput(v.amount)}" data-money></label>
+      <span class="field" style="margin-bottom:4px"><span>나가는 곳</span></span>
+      <div class="seg" role="group" aria-label="나가는 곳">${Object.entries(SOURCE).map(([k, lb]) => `<button type="button" data-act="item-src" data-s="${k}" aria-pressed="${src === k}">${lb}</button>`).join('')}</div>
+      <p class="muted" style="font-size:12.5px;margin:-6px 0 12px">'월급에서 공제'(급여명세서에서 미리 빠짐)나 '회사가 냄'으로 두면 실수령액에서 다시 빼지 않습니다. 실수령액은 통장에 들어온 금액 그대로 넣으면 돼요. 본인분과 회사 지원분이 섞여 있으면 항목을 두 개로 나눠 같은 태그를 붙이세요.</p>
+      <div class="two"><label class="field"><span>월 금액 (매달 다르면 예상치)</span><input id="iAmt" class="money" inputmode="numeric" value="${fmtInput(v.amount)}" data-money></label>
       <label class="field"><span>출금일 (선택)</span><input id="iDay" class="money" inputmode="numeric" value="${v.day || ''}" maxlength="2"></label></div>
       <label class="field"><span>세제 태그 (연말정산 계산용)</span><select id="iTag">${Object.entries(TAGS).map(([k, lb]) => `<option value="${k}" ${(v.tag || '') === k ? 'selected' : ''}>${lb}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" id="iVar" ${v.variable ? 'checked' : ''}>매달 금액이 달라요 (나갈 때 실제 금액 기록)</label>
       <label class="check"><input type="checkbox" id="iOn" ${v.on !== false ? 'checked' : ''}>계산에 포함 (끄면 목록엔 남고 계산에서 빠짐)</label>
       <div class="row" style="margin-top:8px"><button type="button" class="btn ghost" data-act="close">취소</button><button class="btn pri" type="submit">저장</button></div>
       ${it ? '<button type="button" class="link" data-act="item-delete" style="color:var(--warn)">이 항목 삭제</button>' : ''}
+    </form>`;
+}
+
+function paidSheet() {
+  const cfg = store.config;
+  const key = L.currentKey(today, cfg.payday, store.months);
+  const rec = store.months[key];
+  const it = L.itemsOf(rec, cfg).find((x) => x.id === sheet.id) || (cfg.items || []).find((x) => x.id === sheet.id);
+  if (!it) return '<p>항목을 찾을 수 없습니다.</p><div class="row"><button class="btn ghost" data-act="close">닫기</button></div>';
+  const cur = L.itemAmount({ ...it, variable: true }, rec, key, store.months);
+  return `
+    <h3>${esc(it.name)} 실제 금액</h3>
+    <p class="hint">${key.replace('-', '년 ')}월 월급 기간 · ${cur.state === 'paid' ? '기록된 금액을 고칩니다' : `지금은 예상 ${L.won(cur.amount)}원으로 계산 중`}</p>
+    <form id="paidForm" novalidate>
+      <label class="field"><span>이번에 나간 금액</span><input id="pAmt" class="money" inputmode="numeric" value="${fmtInput(cur.amount)}" data-money><span class="err" id="pErr" hidden>금액을 입력하세요.</span></label>
+      <div class="row"><button type="button" class="btn ghost" data-act="close">취소</button><button class="btn pri" type="submit">저장</button></div>
+      ${cur.state === 'paid' ? '<button type="button" class="link" data-act="paid-clear">기록 취소 (예상 금액으로 되돌리기)</button>' : ''}
     </form>`;
 }
 
@@ -658,6 +713,13 @@ function onSubmit(e) {
       rec.spend = { credit: parseMoney($('#tCredit').value), debit: parseMoney($('#tDebit').value), cash: parseMoney($('#tCash').value) };
     });
     closeSheet();
+  } else if (f.id === 'paidForm') {
+    if (!$('#pAmt').value.trim()) { $('#pErr').hidden = false; $('#pAmt').focus(); return; }
+    const amt = parseMoney($('#pAmt').value);
+    const key = L.currentKey(today, cfg.payday, store.months);
+    const id = sheet.id;
+    withUndo(key, `실제 금액 ${L.won(amt)}원 기록`, (rec) => { rec.paid = rec.paid || {}; rec.paid[id] = amt; });
+    closeSheet();
   } else if (f.id === 'itemForm') {
     const name = $('#iName').value.trim(), amount = parseMoney($('#iAmt').value);
     if (!name || !amount) { $('#iErr').hidden = false; return; }
@@ -665,7 +727,8 @@ function onSubmit(e) {
     const next = clone(cfg);
     next.items = next.items || [];
     const kind = sheet.kind || ((next.items.find((x) => x.id === sheet.id) || {}).kind) || 'fixed';
-    const obj = { id: sheet.id || uid(), kind, name, amount, day, tag: $('#iTag').value || '', on: $('#iOn').checked };
+    const source = sheet.source || L.sourceOf(next.items.find((x) => x.id === sheet.id));
+    const obj = { id: sheet.id || uid(), kind, name, amount, day, tag: $('#iTag').value || '', on: $('#iOn').checked, variable: $('#iVar').checked, source };
     const idx = next.items.findIndex((x) => x.id === obj.id);
     if (idx >= 0) next.items[idx] = obj; else next.items.push(obj);
     store.saveConfig(next);
@@ -689,9 +752,22 @@ function onClick(e) {
     }
     case 'sheet-spend': openSheet({ type: 'spend', mode: 'quick', method: 'credit' }); break;
     case 'sheet-item': openSheet({ type: 'item', id: t.dataset.id || null, kind: t.dataset.kind || null }); break;
+    case 'sheet-paid': openSheet({ type: 'paid', id: t.dataset.id }); break;
+    case 'paid-clear': {
+      const key = L.currentKey(today, cfg.payday, store.months);
+      const id = sheet.id;
+      withUndo(key, '기록 취소됨', (rec) => { if (rec.paid) delete rec.paid[id]; });
+      closeSheet();
+      break;
+    }
     case 'spend-mode': sheet.mode = t.dataset.m; renderSheet(); break;
     case 'spend-method': {
       sheet.method = t.dataset.m;
+      t.parentElement.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === t)));
+      break;
+    }
+    case 'item-src': {
+      sheet.source = t.dataset.s;
       t.parentElement.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === t)));
       break;
     }
@@ -739,7 +815,7 @@ function onClick(e) {
       clearAll(); settings = null; store = null; renderSetup();
       break;
     }
-    case 'local-only': settings = { mode: 'local' }; saveSettings(settings); start(); break;
+    case 'local-only': settings = { mode: 'local' }; saveSettings(settings); try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {} start(); break;
     case 'export': {
       const blob = new Blob([store.exportJSON()], { type: 'application/json' });
       const a = document.createElement('a');
@@ -763,6 +839,7 @@ function onInput(e) {
   }
   if (t.id === 'net') { const er = $('#netErr'); if (er) er.hidden = true; }
   if (t.id === 'qAmt') { const er = $('#qErr'); if (er) er.hidden = true; }
+  if (t.id === 'pAmt') { const er = $('#pErr'); if (er) er.hidden = true; }
   if (t.dataset.goal) {
     const g = readGoalForm();
     const { P } = goalParams({ ...store.config, goal: g });

@@ -90,6 +90,71 @@ test('항목 스냅샷: 설정이 바뀌어도 과거 기간은 그대로', () =
   assert.equal(s.fixed, 0);
 });
 
+test('월급에서 미리 빠진 항목·회사 부담: 실수령액 그대로 입력해도 수지가 맞음', () => {
+  const cfg = {
+    payday: 21,
+    items: [
+      { id: 'p1', kind: 'save', name: '연금저축 본인분', amount: 500000, tag: 'pension', source: 'payroll', on: true },
+      { id: 'p2', kind: 'save', name: '연금저축 회사지원', amount: 200000, tag: 'pension', source: 'company', on: true },
+      { id: 's', kind: 'save', name: '적금', amount: 300000, on: true },
+      { id: 'f', kind: 'fixed', name: '통신비', amount: 100000, on: true },
+      { id: 'c', kind: 'fixed', name: '대출이자 회사지원', amount: 200000, source: 'company', on: true },
+    ],
+  };
+  const rec = { salary: { paidOn: '2026-12-21', net: 3000000 }, spend: { credit: 600000, debit: 0, cash: 0 } };
+  const s = L.periodSummary('2026-12', rec, cfg, '2026-12-25');
+  assert.equal(s.pre, 900000);                       // 500,000 + 200,000 + 200,000
+  assert.equal(s.inTotal, 3900000);
+  assert.equal(s.save, 1000000);
+  assert.equal(s.fixed, 300000);
+  assert.equal(s.budget, 3000000 - 300000 - 100000);  // 통장에서 나가는 것만 뺌
+  assert.equal(s.remain, 2000000);
+  // 보존식은 전체 기준으로도 성립
+  assert.equal(s.inTotal - (s.save + s.fixed + s.spent), s.remain);
+  near(s.saveRateActual, (1000000 + 2000000) / 3900000);
+  near(s.fixedRatio, 300000 / 3900000);
+  // 연금 공제 누적에는 본인분 + 회사지원 모두 포함
+  assert.equal(L.yearToDate(2026, { '2026-12': rec }, cfg).tags.pension, 700000);
+  assert.equal(L.sourceOf({}), 'account');
+});
+
+test('매달 금액이 다른 고정비: 예상 → 실제 기록', () => {
+  const cfg = {
+    payday: 21,
+    items: [
+      { id: 'm', kind: 'fixed', name: '관리비', amount: 150000, variable: true, on: true },
+      { id: 't', kind: 'fixed', name: '통신비', amount: 100000, on: true },
+    ],
+  };
+  const months = {
+    '2026-10': { salary: { paidOn: '2026-10-21', net: 3000000 }, paid: { m: 132000 } },
+    '2026-11': { salary: { paidOn: '2026-11-21', net: 3000000 } },
+  };
+  // 11월: 기록 전 → 지난달 실제값 132,000을 예상으로 사용
+  let s = L.periodSummary('2026-11', months['2026-11'], cfg, '2026-12-01', months);
+  assert.equal(s.fixed, 132000 + 100000);
+  assert.equal(s.pending.length, 1);
+  assert.equal(s.pending[0].state, 'estimate');
+  // 지난 기록이 없으면 설정한 예상 금액
+  s = L.periodSummary('2026-11', months['2026-11'], cfg, '2026-12-01', {});
+  assert.equal(s.fixed, 150000 + 100000);
+  // 실제 기록 후
+  const rec = { ...months['2026-11'], paid: { m: 171500 } };
+  s = L.periodSummary('2026-11', rec, cfg, '2026-12-01', months);
+  assert.equal(s.fixed, 171500 + 100000);
+  assert.equal(s.pending.length, 0);
+  assert.equal(s.variable[0].state, 'paid');
+  assert.equal(s.remain, 3000000 - 271500);
+});
+
+test('스냅샷 이후에 켠 변동 표시도 반영, 연간 태그 합계는 실제값', () => {
+  const cfg = { payday: 21, items: [{ id: 'p', kind: 'save', name: '연금저축', amount: 500000, tag: 'pension', variable: true, on: true }] };
+  const snap = [{ id: 'p', kind: 'save', name: '연금저축', amount: 500000, tag: 'pension', on: true }];
+  const months = { '2026-12': { salary: { paidOn: '2026-12-21', net: 1 }, items: snap, paid: { p: 1500000 } } };
+  assert.equal(L.itemsOf(months['2026-12'], cfg)[0].variable, true);
+  assert.equal(L.yearToDate(2026, months, cfg).tags.pension, 1500000);
+});
+
 test('연도 경계 일수 비례 배분', () => {
   near(L.yearShare('2026-12-25', '2027-01-24', 2026), 7 / 31);
   near(L.yearShare('2026-12-25', '2027-01-24', 2027), 24 / 31);
